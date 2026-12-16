@@ -190,6 +190,7 @@ type WifiPlugin = {
   openAppSettings(): Promise<void>;
   openWifiSettings(): Promise<void>;
   openUrl(o: { url: string }): Promise<void>;
+  getLocation(o: { timeoutMs?: number; goodAccuracy?: number }): Promise<{ permission?: string; locationEnabled?: boolean; lat?: number; lng?: number; accuracy?: number; ageMs?: number; mocked?: boolean }>;
 };
 /** بعض هواتف شاومي لا تُظهر نافذة طلب الإذن فيبقى الطلب معلّقاً — لا ننتظر للأبد. */
 const within = <T,>(p: Promise<T>, ms: number) =>
@@ -285,6 +286,68 @@ export async function allowLocation(): Promise<boolean> {
     return false;
   }
 }
+/** قراءة موقع للتسجيل البديل — تُرسل للخادم كما هي ليتحقق منها */
+export type GeoFix = { lat: number; lng: number; accuracy: number; ageMs: number; mocked?: boolean };
+export type GeoResult = { fix: GeoFix } | { error: 'denied' | 'off' | 'timeout' | 'unsupported' | 'insecure' };
+
+/** موقع المتصفح: نراقب القراءات حتى تبلغ الدقة المطلوبة أو تنتهي المهلة، ونأخذ أدقها */
+function browserLocation(timeoutMs: number, good: number, onProgress?: (acc: number) => void): Promise<GeoResult> {
+  if (typeof window !== 'undefined' && !window.isSecureContext) return Promise.resolve({ error: 'insecure' });
+  const geo = typeof navigator !== 'undefined' ? navigator.geolocation : undefined;
+  if (!geo) return Promise.resolve({ error: 'unsupported' });
+  return new Promise(resolve => {
+    let best: GeolocationPosition | null = null;
+    let id = 0;
+    const done = (r: GeoResult) => {
+      geo.clearWatch(id);
+      window.clearTimeout(timer);
+      resolve(r);
+    };
+    const fin = () =>
+      best
+        ? done({ fix: { lat: best.coords.latitude, lng: best.coords.longitude, accuracy: Math.round(best.coords.accuracy), ageMs: Math.max(0, Date.now() - best.timestamp) } })
+        : done({ error: 'timeout' });
+    const timer = window.setTimeout(fin, timeoutMs);
+    id = geo.watchPosition(
+      p => {
+        if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
+        onProgress?.(Math.round(best.coords.accuracy));
+        if (best.coords.accuracy <= good) fin();
+      },
+      e => {
+        if (e.code === e.PERMISSION_DENIED) done({ error: 'denied' });
+        else if (e.code === e.POSITION_UNAVAILABLE && !best) done({ error: 'off' });
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: timeoutMs },
+    );
+  });
+}
+
+/**
+ * موقع الهاتف الحالي بدقة عالية. في التطبيق: من النظام مباشرة (مع كشف المواقع الوهمية)،
+ * وفي الموقع/النسخ الأقدم: من المتصفح. onProgress يبلّغ الدقة أولاً بأول (حيث تتوفر).
+ */
+export async function readLocation(o: { timeoutMs?: number; goodAccuracy?: number; onProgress?: (acc: number) => void } = {}): Promise<GeoResult> {
+  const timeoutMs = o.timeoutMs ?? 15000;
+  const good = o.goodAccuracy ?? 20;
+  if (isNative()) {
+    try {
+      const { plugin } = await wifi();
+      if (!(await locationGranted(plugin)) && !(await allowLocation())) return { error: 'denied' };
+      const r = await within(plugin.getLocation({ timeoutMs, goodAccuracy: good }), timeoutMs + 4000);
+      if (r) {
+        if (r.permission === 'denied') return { error: 'denied' };
+        if (r.locationEnabled === false) return { error: 'off' };
+        if (typeof r.lat === 'number' && typeof r.lng === 'number') return { fix: { lat: r.lat, lng: r.lng, accuracy: Math.round(r.accuracy ?? 9999), ageMs: r.ageMs ?? 0, mocked: !!r.mocked } };
+        return { error: 'timeout' };
+      }
+    } catch {
+      // نسخة أقدم من التطبيق بلا getLocation: نكمل بموقع المتصفح
+    }
+  }
+  return browserLocation(timeoutMs, good, o.onProgress);
+}
+
 /** شبكات الواي فاي المحيطة بالهاتف (للمدير). في المتصفح (تطوير): نقاط تجريبية حول fot_dev_bssid. */
 export async function scanWifi(): Promise<WifiScanResult> {
   if (!isNative()) {

@@ -3,7 +3,11 @@ package com.deemaalhayat.team;
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
+import android.os.SystemClock;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -36,6 +40,8 @@ import com.getcapacitor.annotation.PermissionCallback;
     }
 )
 public class WifiInfoPlugin extends Plugin {
+
+    private interface LocSink { void accept(Location l); }
 
     @PluginMethod
     public void getInfo(PluginCall call) {
@@ -157,6 +163,76 @@ public class WifiInfoPlugin extends Plugin {
             r.put("networks", list);
             call.resolve(r);
         }, started ? 3500 : 300);
+    }
+
+    /**
+     * موقع الهاتف للتسجيل البديل (حين تتعذّر الشبكة): أدق قراءة خلال المهلة من GPS والشبكة معاً،
+     * مع عمرها ودقتها وهل هي وهمية (تطبيقات تغيير الموقع) — يتحقق الخادم من كل ذلك.
+     */
+    @PluginMethod
+    @SuppressWarnings({ "MissingPermission", "deprecation" })
+    public void getLocation(PluginCall call) {
+        if (getPermissionState("location") != PermissionState.GRANTED) {
+            JSObject r = new JSObject();
+            r.put("permission", "denied");
+            call.resolve(r);
+            return;
+        }
+        final LocationManager lm = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null || !LocationManagerCompat.isLocationEnabled(lm)) {
+            JSObject r = new JSObject();
+            r.put("permission", "granted");
+            r.put("locationEnabled", false);
+            call.resolve(r);
+            return;
+        }
+        final int timeoutMs = Math.max(4000, Math.min(30000, call.getInt("timeoutMs", 15000)));
+        final float goodEnough = call.getFloat("goodAccuracy", 20f);
+        final Handler h = new Handler(Looper.getMainLooper());
+        final Location[] best = { null };
+        final boolean[] done = { false };
+        final LocationListener[] holder = { null };
+        final Runnable finish = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            try { if (holder[0] != null) lm.removeUpdates(holder[0]); } catch (Exception ignored) { }
+            JSObject r = new JSObject();
+            r.put("permission", "granted");
+            r.put("locationEnabled", true);
+            Location l = best[0];
+            if (l != null) {
+                r.put("lat", l.getLatitude());
+                r.put("lng", l.getLongitude());
+                r.put("accuracy", l.hasAccuracy() ? l.getAccuracy() : 9999);
+                r.put("ageMs", Math.max(0, (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000L));
+                r.put("provider", l.getProvider());
+                boolean mock = Build.VERSION.SDK_INT >= 31 ? l.isMock() : l.isFromMockProvider();
+                r.put("mocked", mock);
+            }
+            call.resolve(r);
+        };
+        final LocSink offer = l -> {
+            if (l == null || done[0]) return;
+            long age = (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000L;
+            if (age > 60_000) return;
+            if (best[0] == null || (l.hasAccuracy() && l.getAccuracy() < best[0].getAccuracy())) best[0] = l;
+            if (best[0].hasAccuracy() && best[0].getAccuracy() <= goodEnough) h.post(finish);
+        };
+        // قراءة حديثة جداً من ذاكرة النظام (أقل من دقيقة) تُقبل مبدئياً، ثم نحسّنها بقراءات حيّة
+        for (String p : new String[] { LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER }) {
+            try { offer.accept(lm.getLastKnownLocation(p)); } catch (Exception ignored) { }
+        }
+        if (done[0]) return;
+        holder[0] = new LocationListener() {
+            @Override public void onLocationChanged(Location l) { offer.accept(l); }
+            @Override public void onStatusChanged(String p, int s, android.os.Bundle b) { }
+            @Override public void onProviderEnabled(String p) { }
+            @Override public void onProviderDisabled(String p) { }
+        };
+        for (String p : new String[] { LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER }) {
+            try { if (lm.isProviderEnabled(p)) lm.requestLocationUpdates(p, 500, 0, holder[0], Looper.getMainLooper()); } catch (Exception ignored) { }
+        }
+        h.postDelayed(finish, timeoutMs);
     }
 
     @PluginMethod

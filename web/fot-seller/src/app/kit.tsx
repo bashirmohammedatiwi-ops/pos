@@ -19,6 +19,12 @@ function Svg({ size = 22, children, fill = 'none' }: { size?: number; children: 
 }
 
 export const I = {
+  pin: ({ size, filled }: IconProps) => (
+    <Svg size={size}>
+      <path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z" fill={filled ? 'currentColor' : 'none'} fillOpacity={filled ? 0.16 : 0} />
+      <circle cx="12" cy="10" r="2.4" />
+    </Svg>
+  ),
   home: ({ size, filled }: IconProps) => (
     <Svg size={size}>
       <path d="M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5H15v-5.5H9v5.5H5.5A1.5 1.5 0 0 1 4 19z" fill={filled ? 'currentColor' : 'none'} fillOpacity={filled ? 0.16 : 0} />

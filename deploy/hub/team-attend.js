@@ -4,6 +4,8 @@ const { HUB_VERSION } = require('./version');
 /*
  * تطبيق الفريق — الحضور والانصراف والاستراحة (على خادم الـ VPS).
  *   · الشبكات المسموحة: BSSID للواي فاي و/أو عنوان IP العام للمحل (يقرؤه الخادم لا الهاتف).
+ *   · البديل عند تعذّر الشبكة (اختياري): موقع الهاتف (GPS) داخل دائرة حول موقع المحل — بدقة كافية وقراءة حديثة
+ *     وغير وهمية؛ كل تسجيل يحفظ طريقته (شبكة/موقع) والمسافة، ويُبلَّغ المدراء بتسجيلات الموقع.
  *   · الدوام: افتراضي عام + وردية لكل موظف + وقت خاص لكل يوم من أسبوعه؛ التأخير يُحسب بتوقيت العراق مع مهلة سماح.
  *   · كل سجل حضور يحفظ دوام يومه، فتغيير الدوام لاحقاً لا يغيّر حساب الأيام الماضية.
  *   · الاستراحة: رصيد يومي وعدد مرات؛ تنبيه وتجاوز يُبلَّغان للموظف والمدراء.
@@ -29,6 +31,12 @@ const DEFAULTS = {
   otMinMinutes: 15,
   otRoundMinutes: 15,
   otCountDayOff: true,
+  // البديل: التسجيل بموقع الهاتف داخل محيط المحل إن تعذّر التحقق من الشبكة
+  geoFallback: false,
+  // أسوأ دقة مقبولة لقراءة الموقع (متر)
+  geoMaxAccuracy: 60,
+  // إشعار المدراء عند كل تسجيل بالموقع
+  geoNotify: true,
 };
 
 const iraqDate = (ms = Date.now()) => new Date(ms + IRAQ_MS).toISOString().slice(0, 10);
@@ -169,6 +177,19 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
      CREATE INDEX ix_mattend_date ON manager_attendance(date);`,
     // الحضور خارج وقت الدوام: مسموح، ويُعلَّم للمدراء
     `ALTER TABLE attendance ADD COLUMN outside_shift INTEGER NOT NULL DEFAULT 0;`,
+    // مواقع المحل (البديل بالموقع) + طريقة التحقق لكل تسجيل والموقع المقروء
+    `CREATE TABLE sites (
+       id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL,
+       radius INTEGER NOT NULL DEFAULT 80, is_active INTEGER NOT NULL DEFAULT 1, created_by TEXT, created_at TEXT NOT NULL
+     );
+     ALTER TABLE attendance ADD COLUMN in_method TEXT;
+     ALTER TABLE attendance ADD COLUMN in_geo TEXT;
+     ALTER TABLE attendance ADD COLUMN out_method TEXT;
+     ALTER TABLE attendance ADD COLUMN out_geo TEXT;
+     ALTER TABLE manager_attendance ADD COLUMN in_method TEXT;
+     ALTER TABLE manager_attendance ADD COLUMN in_geo TEXT;
+     ALTER TABLE manager_attendance ADD COLUMN out_method TEXT;
+     ALTER TABLE manager_attendance ADD COLUMN out_geo TEXT;`,
   ];
   const done = new Set(db.prepare('SELECT id FROM _attend_migrations').all().map(r => r.id));
   MIGRATIONS.forEach((sql, i) => {
@@ -215,6 +236,9 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (typeof body.otCountDayOff === 'boolean') next.otCountDayOff = body.otCountDayOff;
     if (typeof body.requireIp === 'boolean') next.requireIp = body.requireIp;
     if (typeof body.allowIpOnly === 'boolean') next.allowIpOnly = body.allowIpOnly;
+    if (typeof body.geoFallback === 'boolean') next.geoFallback = body.geoFallback;
+    if (typeof body.geoNotify === 'boolean') next.geoNotify = body.geoNotify;
+    num('geoMaxAccuracy', 10, 300);
     db.prepare("INSERT INTO settings (key, value) VALUES ('attend', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(next));
     audit(actor, 'attend.settings', null, next);
     return next;
@@ -498,6 +522,96 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     };
   }
 
+  /* ── البديل بالموقع: مواقع المحل والتحقق من موقع الهاتف ── */
+  const sites = () => db.prepare('SELECT * FROM sites ORDER BY id').all();
+  const geoEnabled = () => !!settings().geoFallback && sites().some(x => x.is_active);
+  const siteView = x => ({ id: x.id, name: x.name, lat: x.lat, lng: x.lng, radius: x.radius, isActive: !!x.is_active, createdBy: x.created_by, createdAt: x.created_at });
+  function saveSite(id, body, actor) {
+    const name = String(body.name || '').trim().slice(0, 80) || 'المحل';
+    const lat = Number(body.lat);
+    const lng = Number(body.lng);
+    const radius = Math.round(Number(body.radius ?? 80));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0))
+      return { status: 400, body: { error: 'إحداثيات غير صالحة — مثال: 33.3152, 44.3661' } };
+    if (!Number.isFinite(radius) || radius < 20 || radius > 1000) return { status: 400, body: { error: 'نصف القطر بين 20 و 1000 متر' } };
+    const active = body.isActive === false ? 0 : 1;
+    if (id) {
+      if (!db.prepare('SELECT id FROM sites WHERE id = ?').get(id)) return { status: 404, body: { error: 'الموقع غير موجود' } };
+      db.prepare('UPDATE sites SET name=?, lat=?, lng=?, radius=?, is_active=? WHERE id=?').run(name, lat, lng, radius, active, id);
+      audit(actor, 'site.update', id, { name, lat, lng, radius, active });
+    } else {
+      const r = db.prepare('INSERT INTO sites (name, lat, lng, radius, is_active, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(name, lat, lng, radius, active, actor, now());
+      id = Number(r.lastInsertRowid);
+      audit(actor, 'site.create', id, { name, lat, lng, radius });
+    }
+    return { status: 200, body: siteView(db.prepare('SELECT * FROM sites WHERE id = ?').get(id)) };
+  }
+  /** المسافة بالأمتار بين نقطتين (هافرساين) */
+  function meters(a1, o1, a2, o2) {
+    const R = 6371000;
+    const r = d => (d * Math.PI) / 180;
+    const x = Math.sin(r(a2 - a1) / 2) ** 2 + Math.cos(r(a1)) * Math.cos(r(a2)) * Math.sin(r(o2 - o1) / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
+  }
+  /**
+   * موقع الهاتف: { lat, lng, accuracy, ageMs, mocked }. يُقبل إن كان حديثاً (دقيقتان) وغير وهمي، بدقة لا تتجاوز الحد،
+   * وداخل نصف قطر أقرب موقع للمحل (مع سماحية صغيرة بقدر الدقة، حتى 25 م).
+   */
+  function verifyGeo(g, s) {
+    const list = sites().filter(x => x.is_active);
+    const lat = Number(g?.lat);
+    const lng = Number(g?.lng);
+    const acc = Math.round(Number(g?.accuracy));
+    const age = Number(g?.ageMs ?? 0);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return { ok: false, error: 'تعذّر قراءة موقعك — فعّل الموقع (GPS) وأعد المحاولة' };
+    const base = { lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, acc: Number.isFinite(acc) ? acc : null };
+    if (g.mocked === true) return { ok: false, geo: base, error: 'رُفض الموقع: الهاتف يستخدم موقعاً وهمياً — أطفئ تطبيقات تغيير الموقع' };
+    if (!Number.isFinite(acc) || acc <= 0) return { ok: false, geo: base, error: 'تعذّر قراءة دقة الموقع — أعد المحاولة' };
+    if (!Number.isFinite(age) || age > 120_000 || age < -60_000) return { ok: false, geo: base, error: 'قراءة الموقع قديمة — أعد المحاولة' };
+    if (acc > s.geoMaxAccuracy) return { ok: false, geo: base, error: `دقة الموقع ضعيفة (±${acc} م) — فعّل «الدقة العالية» واقترب من الباب ثم أعد المحاولة` };
+    let best = null;
+    for (const x of list) {
+      const d = meters(lat, lng, x.lat, x.lng);
+      if (!best || d - x.radius < best.d - best.site.radius) best = { site: x, d };
+    }
+    if (!best) return { ok: false, geo: base, error: 'لم يُضبط موقع المحل بعد — راجع الإدارة' };
+    const dist = Math.round(best.d);
+    const geo = { ...base, dist, siteId: best.site.id, siteName: best.site.name, radius: best.site.radius };
+    if (best.d > best.site.radius + Math.min(acc, 25))
+      return { ok: false, geo, error: `أنت على بعد ${dist} م من ${best.site.name} — التسجيل بالموقع داخل المحل فقط (ضمن ${best.site.radius} م)` };
+    return { ok: true, geo };
+  }
+  /** التحقق من وجود الموظف في المحل: الشبكة أولاً، وإن تعذّرت (والبديل مفعّل) موقع الهاتف. */
+  function checkPresence(req, body) {
+    const net = checkNetwork(req, body.bssid, body.client);
+    if (net.ok) return { ...net, method: 'network', geo: null };
+    const s = settings();
+    const geoOn = s.geoFallback && sites().some(x => x.is_active);
+    if (!geoOn) return net;
+    if (!body.geo) return { ...net, geoAvailable: true };
+    const v = verifyGeo(body.geo, s);
+    if (!v.ok) return { ok: false, ip: net.ip, bssid: net.bssid, error: v.error, geoAvailable: true, geoRejected: true, geo: v.geo ?? null, netError: net.error };
+    return { ok: true, ip: net.ip, bssid: net.bssid, network: null, enforced: true, method: 'geo', geo: v.geo, netError: net.error };
+  }
+  const refusal = net => ({ status: 403, body: { error: net.error, code: 'network', geo: net.geoAvailable ? (net.geoRejected ? 'rejected' : 'available') : undefined } });
+  const geoJson = net => (net.method === 'geo' && net.geo ? JSON.stringify(net.geo) : null);
+  const parseGeo = raw => {
+    try {
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** إشعار المدراء بتسجيل تمّ بالموقع (الشبكة لم تتحقق) — للمراجعة */
+  function geoNote(name, what, net, staffId) {
+    if (!settings().geoNotify) return;
+    const g = net.geo || {};
+    const note = { type: 'attend.geo', title: `${what} بالموقع — ${name}`, body: `الشبكة لم تتحقق — على بعد ${g.dist ?? '?'} م من ${g.siteName ?? 'المحل'} (دقة ±${g.acc ?? '?'} م)`, link: '/attend', data: { staffId } };
+    notify('manager', managerIds(), note);
+    if (staffId) notifySupervisors(staffId, 'viewAttendance', note);
+  }
+
   /* ── الحضور ── */
   const windowOf = (staffId, ms = Date.now()) => (planOf(staffId).plan === 'hourly' ? { date: iraqDate(ms), start: ms, end: ms } : shiftWindow(d => shiftOf(staffId, d), ms, settings().earlyMinutes));
   /**
@@ -535,6 +649,11 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       autoClosed: !!a.auto_closed,
       // سجّل حضوره خارج وقت دوامه (قبل نافذة الحضور أو بعد نهاية الدوام)
       outsideShift: !!a.outside_shift,
+      // طريقة التحقق: network (شبكة المحل) أو geo (موقع الهاتف) — والسجلات الأقدم شبكة
+      inMethod: a.in_method || (a.in_ip || a.in_bssid ? 'network' : null),
+      outMethod: a.check_out ? a.out_method || (a.out_ip || a.out_bssid ? 'network' : null) : null,
+      inGeo: parseGeo(a.in_geo),
+      outGeo: parseGeo(a.out_geo),
       edited: !!a.edited_by,
       note: a.note,
       workedMinutes: Math.max(0, Math.round((end - Date.parse(a.check_in)) / 60_000) - breakMin),
@@ -567,7 +686,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       breakLeftMinutes: Math.max(0, shift.breakMinutes - used),
       breaksLeft: Math.max(0, shift.maxBreaks - (view?.breaks.length ?? 0)),
       history,
-      network: { enforced: settings().enforceNetwork, configured: nets.length > 0, needsBssid: nets.some(n => n.bssid) },
+      network: { enforced: settings().enforceNetwork, configured: nets.length > 0, needsBssid: nets.some(n => n.bssid), geo: geoEnabled(), geoMaxAccuracy: settings().geoMaxAccuracy },
       breakWarnMinutes: settings().breakWarnMinutes,
       overtime: shift.overtime ? overtimeMonth(s.id) : null,
       hours: shift.hourly ? myHours(s.id) : null,
@@ -640,10 +759,10 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
   }
 
   function checkIn(req, s, body) {
-    const net = checkNetwork(req, body.bssid, body.client);
+    const net = checkPresence(req, body);
     if (!net.ok) {
-      audit(`staff:${s.id}`, 'attend.refused', null, { ip: net.ip, bssid: net.bssid, error: net.error });
-      return { status: 403, body: { error: net.error, code: 'network' } };
+      audit(`staff:${s.id}`, 'attend.refused', null, { ip: net.ip, bssid: net.bssid, error: net.error, geo: net.geo ?? undefined });
+      return refusal(net);
     }
     const hourly = planOf(s.id).plan === 'hourly';
     const cur = currentRow(s.id);
@@ -652,7 +771,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       const back = now();
       const gap = Math.max(0, Math.round((Date.parse(back) - Date.parse(cur.check_out)) / 60_000));
       db.prepare('INSERT INTO breaks (attendance_id, staff_id, start_at, end_at, planned_minutes, over_minutes, warned, ip, bssid) VALUES (?, ?, ?, ?, ?, 0, 3, ?, ?)').run(cur.id, s.id, cur.check_out, back, gap, net.ip, net.bssid);
-      db.prepare('UPDATE attendance SET check_out = NULL, out_ip = NULL, out_bssid = NULL, auto_closed = 0 WHERE id = ?').run(cur.id);
+      db.prepare('UPDATE attendance SET check_out = NULL, out_ip = NULL, out_bssid = NULL, out_method = NULL, out_geo = NULL, auto_closed = 0 WHERE id = ?').run(cur.id);
       audit(`staff:${s.id}`, 'attend.resume', cur.id, { ip: net.ip, gap });
       emitManagers('attend', { staffId: s.id });
       return { status: 200, body: myState(s) };
@@ -669,9 +788,10 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const outside = !hourly && !day?.off && (ms < w.start - st.earlyMinutes * 60_000 || ms > w.end);
     const lateRaw = Math.floor((ms - w.start) / 60_000);
     const late = !hourly && !outside && lateRaw > st.graceMinutes ? lateRaw : 0;
-    const r = db.prepare('INSERT INTO attendance (staff_id, date, check_in, in_ip, in_bssid, network_id, device_id, late_minutes, shift_start, shift_end, shift_break, outside_shift) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(s.id, w.date, t, net.ip, net.bssid, net.network?.id ?? null, String(body.deviceId || '').slice(0, 120) || null, late, shift.start, shift.end, shift.breakMinutes, outside ? 1 : 0);
-    audit(`staff:${s.id}`, 'attend.in', Number(r.lastInsertRowid), { ip: net.ip, bssid: net.bssid, late, outside });
+    const r = db.prepare('INSERT INTO attendance (staff_id, date, check_in, in_ip, in_bssid, network_id, device_id, late_minutes, shift_start, shift_end, shift_break, outside_shift, in_method, in_geo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(s.id, w.date, t, net.ip, net.bssid, net.network?.id ?? null, String(body.deviceId || '').slice(0, 120) || null, late, shift.start, shift.end, shift.breakMinutes, outside ? 1 : 0, net.method, geoJson(net));
+    audit(`staff:${s.id}`, 'attend.in', Number(r.lastInsertRowid), { ip: net.ip, bssid: net.bssid, late, outside, method: net.method, geo: net.geo ?? undefined });
+    if (net.method === 'geo') geoNote(s.name, 'تسجيل حضور', net, s.id);
     if (outside) {
       const hm = new Date(ms + IRAQ_MS).toISOString().slice(11, 16);
       const outNote = { type: 'attend.outside', title: `${s.name} سجّل حضوره خارج وقت دوامه`, body: `سجّل ${hm} — دوامه ⁦${shift.start}–${shift.end}⁩`, link: '/attend?f=outside', data: { staffId: s.id } };
@@ -699,13 +819,14 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const a = currentRow(s.id);
     if (!a) return { status: 400, body: { error: 'لم تسجّل حضورك اليوم' } };
     if (a.check_out) return { status: 409, body: { error: 'سجّلت انصرافك مسبقاً' } };
-    const net = checkNetwork(req, body.bssid, body.client);
-    if (!net.ok) return { status: 403, body: { error: net.error, code: 'network' } };
+    const net = checkPresence(req, body);
+    if (!net.ok) return refusal(net);
     const t = now();
     const ob = openBreak(a.id);
     if (ob) closeBreak(ob, t);
-    db.prepare('UPDATE attendance SET check_out = ?, out_ip = ?, out_bssid = ? WHERE id = ?').run(t, net.ip, net.bssid, a.id);
-    audit(`staff:${s.id}`, 'attend.out', a.id, { ip: net.ip });
+    db.prepare('UPDATE attendance SET check_out = ?, out_ip = ?, out_bssid = ?, out_method = ?, out_geo = ? WHERE id = ?').run(t, net.ip, net.bssid, net.method, geoJson(net), a.id);
+    audit(`staff:${s.id}`, 'attend.out', a.id, { ip: net.ip, method: net.method, geo: net.geo ?? undefined });
+    if (net.method === 'geo') geoNote(s.name, 'تسجيل انصراف', net, s.id);
     emitManagers('attend', { staffId: s.id });
     return { status: 200, body: myState(s) };
   }
@@ -722,8 +843,8 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const a = currentRow(s.id);
     if (!a || a.check_out) return { status: 400, body: { error: 'سجّل حضورك أولاً' } };
     if (openBreak(a.id)) return { status: 409, body: { error: 'أنت في استراحة الآن' } };
-    const net = checkNetwork(req, body.bssid, body.client);
-    if (!net.ok) return { status: 403, body: { error: net.error, code: 'network' } };
+    const net = checkPresence(req, body);
+    if (!net.ok) return refusal(net);
     const shift = shiftOf(s.id);
     const list = breaksOf(a.id);
     if (list.length >= shift.maxBreaks) return { status: 400, body: { error: `استنفدت عدد الاستراحات اليوم (${shift.maxBreaks})` } };
@@ -739,8 +860,8 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const a = currentRow(s.id);
     const b = a ? openBreak(a.id) : null;
     if (!b) return { status: 400, body: { error: 'لست في استراحة' } };
-    const net = checkNetwork(req, body.bssid, body.client);
-    if (!net.ok) return { status: 403, body: { error: net.error, code: 'network' } };
+    const net = checkPresence(req, body);
+    if (!net.ok) return refusal(net);
     const over = closeBreak(b, now());
     audit(`staff:${s.id}`, 'break.end', b.id, { over });
     emitManagers('attend', { staffId: s.id });
@@ -880,6 +1001,10 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     edited: !!r.edited_by,
     editedBy: r.edited_by,
     note: r.note,
+    inMethod: r.in_method || (r.in_ip || r.in_bssid ? 'network' : null),
+    outMethod: r.check_out ? r.out_method || (r.out_ip || r.out_bssid ? 'network' : null) : null,
+    inGeo: parseGeo(r.in_geo),
+    outGeo: parseGeo(r.out_geo),
   });
   const mOpen = mid => db.prepare('SELECT * FROM manager_attendance WHERE manager_id = ? AND check_out IS NULL ORDER BY id DESC LIMIT 1').get(mid);
   /** أيام الفترة كلها (حتى الفارغة) بفتراتها — للمخطط الزمني */
@@ -913,20 +1038,20 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       lastWeek: mSum(mid, addDays(start, -7), addDays(start, -1)),
       month: mSum(mid, `${today.slice(0, 8)}01`, today),
       days: mDays(mid, addDays(today, -13), today),
-      network: { enforced: settings().enforceNetwork, configured: nets.length > 0, needsBssid: nets.some(n => bssidsOf(n).length > 0) },
+      network: { enforced: settings().enforceNetwork, configured: nets.length > 0, needsBssid: nets.some(n => bssidsOf(n).length > 0), geo: geoEnabled(), geoMaxAccuracy: settings().geoMaxAccuracy },
     };
   }
   function mIn(req, m, body) {
     const mid = Number(m.id);
     if (mOpen(mid)) return { status: 409, body: { error: 'سجّلت حضورك مسبقاً — سجّل انصرافك أولاً' } };
-    const net = checkNetwork(req, body.bssid, body.client);
+    const net = checkPresence(req, body);
     if (!net.ok) {
-      audit(`manager:${mid}`, 'mattend.refused', null, { ip: net.ip, bssid: net.bssid, error: net.error });
-      return { status: 403, body: { error: net.error, code: 'network' } };
+      audit(`manager:${mid}`, 'mattend.refused', null, { ip: net.ip, bssid: net.bssid, error: net.error, geo: net.geo ?? undefined });
+      return refusal(net);
     }
     const t = now();
-    const r = db.prepare('INSERT INTO manager_attendance (manager_id, date, check_in, in_ip, in_bssid) VALUES (?, ?, ?, ?, ?)').run(mid, iraqDate(Date.parse(t)), t, net.ip, net.bssid);
-    audit(`manager:${mid}`, 'mattend.in', Number(r.lastInsertRowid), { ip: net.ip });
+    const r = db.prepare('INSERT INTO manager_attendance (manager_id, date, check_in, in_ip, in_bssid, in_method, in_geo) VALUES (?, ?, ?, ?, ?, ?, ?)').run(mid, iraqDate(Date.parse(t)), t, net.ip, net.bssid, net.method, geoJson(net));
+    audit(`manager:${mid}`, 'mattend.in', Number(r.lastInsertRowid), { ip: net.ip, method: net.method, geo: net.geo ?? undefined });
     emitManagers('mattend', { managerId: mid });
     return { status: 200, body: mState(mid) };
   }
@@ -934,10 +1059,10 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const mid = Number(m.id);
     const a = mOpen(mid);
     if (!a) return { status: 400, body: { error: 'لم تسجّل حضورك' } };
-    const net = checkNetwork(req, body.bssid, body.client);
-    if (!net.ok) return { status: 403, body: { error: net.error, code: 'network' } };
-    db.prepare('UPDATE manager_attendance SET check_out = ?, out_ip = ?, out_bssid = ? WHERE id = ?').run(now(), net.ip, net.bssid, a.id);
-    audit(`manager:${mid}`, 'mattend.out', a.id, { ip: net.ip });
+    const net = checkPresence(req, body);
+    if (!net.ok) return refusal(net);
+    db.prepare('UPDATE manager_attendance SET check_out = ?, out_ip = ?, out_bssid = ?, out_method = ?, out_geo = ? WHERE id = ?').run(now(), net.ip, net.bssid, net.method, geoJson(net), a.id);
+    audit(`manager:${mid}`, 'mattend.out', a.id, { ip: net.ip, method: net.method, geo: net.geo ?? undefined });
     emitManagers('mattend', { managerId: mid });
     return { status: 200, body: mState(mid) };
   }
@@ -1140,7 +1265,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (req.method === 'GET' && p === '/api/team/attend') return ctx.send(res, 200, myState(s)), true;
     if (req.method === 'GET' && p === '/api/team/attend/probe') {
       const net = checkNetwork(req, url.searchParams.get('bssid'), url.searchParams.get('client'));
-      ctx.send(res, 200, { ok: net.ok, ip: net.ip, network: net.network ? net.network.name : null, viaIp: !!net.viaIp, error: net.ok ? null : net.error });
+      ctx.send(res, 200, { ok: net.ok, ip: net.ip, network: net.network ? net.network.name : null, viaIp: !!net.viaIp, error: net.ok ? null : net.error, geo: geoEnabled() });
       return true;
     }
     const body = req.method === 'POST' ? (await json(req)) || {} : {};
@@ -1183,7 +1308,18 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (req.method === 'GET' && sub === 'attend/board') return send(200, board(allow, showPay)), true;
     if (req.method === 'GET' && sub === 'attend/hours') return send(200, hoursReport(url, allow, showPay)), true;
     if (req.method === 'GET' && sub === 'attend/log') return send(200, log(url, allow)), true;
-    if (req.method === 'GET' && sub === 'attend/settings') return send(200, { settings: settings(), networks: networks().map(netView), shopIp: shopIp() }), true;
+    if (req.method === 'GET' && sub === 'attend/settings') return send(200, { settings: settings(), networks: networks().map(netView), sites: sites().map(siteView), shopIp: shopIp() }), true;
+    if (req.method === 'GET' && sub === 'sites') return send(200, sites().map(siteView)), true;
+    if (req.method === 'POST' && sub === 'sites') return reply(res, saveSite(null, (await json(req)) || {}, actor), open), true;
+    {
+      const sm = sub.match(/^sites\/(\d+)$/);
+      if (sm && req.method === 'PUT') return reply(res, saveSite(Number(sm[1]), (await json(req)) || {}, actor), open), true;
+      if (sm && req.method === 'DELETE') {
+        db.prepare('DELETE FROM sites WHERE id = ?').run(Number(sm[1]));
+        audit(actor, 'site.delete', Number(sm[1]), null);
+        return send(200, { ok: true }), true;
+      }
+    }
     if (req.method === 'PUT' && sub === 'attend/settings') return send(200, saveSettings((await json(req)) || {}, actor)), true;
     if (req.method === 'POST' && sub === 'attend/manual') {
       const body = (await json(req)) || {};

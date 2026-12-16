@@ -1186,3 +1186,173 @@
 }
 .t-pick.on { background: var(--brand); border-color: var(--brand); }
 .t-pick svg { width: 15px; height: 15px; }
+
+/* ── البديل بالموقع: نافذة التسجيل بموقع الهاتف ── */
+.t-net .t-net-geo {
+  display: block;
+  margin-top: 3px;
+  font-weight: 500;
+  opacity: 0.9;
+}
+.t-geo .t-geo-pulse {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.t-geo .t-geo-pulse.bad {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.t-geo .t-geo-pulse.on::before,
+.t-geo .t-geo-pulse.on::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 2px solid var(--brand);
+  animation: t-geo-ring 1.8s ease-out infinite;
+}
+.t-geo .t-geo-pulse.on::after {
+  animation-delay: 0.9s;
+}
+@keyframes t-geo-ring {
+  from { transform: scale(1); opacity: 0.55; }
+  to { transform: scale(1.9); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .t-geo .t-geo-pulse.on::before,
+  .t-geo .t-geo-pulse.on::after { animation: none; opacity: 0.3; }
+}
+.t-geo p.why {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-sunk);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  text-align: start;
+}
+.t-geo p.why svg { flex-shrink: 0; margin-top: 3px; }
+.t-geo .t-geo-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 14px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--brand-ink);
+}
+.t-geo .t-geo-status .spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid var(--brand-soft);
+  border-top-color: var(--brand);
+  animation: spin 0.8s linear infinite;
+}
+.t-geo .t-geo-link {
+  margin-top: 10px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--brand);
+  text-decoration: underline;
+}
+
+/* ── إعداد موقع المحل (المدير) ── */
+.t-geo-card { padding: 4px 14px 8px; }
+.t-geo-card .t-check small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+.t-geo-card .t-check b { font-size: 14px; font-weight: 700; }
+.t-geo-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.t-geo-card .t-geo-row + .t-check { border-top: 1px solid var(--line); }
+.t-geo-warn {
+  margin: 2px 0 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.t-geo-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.t-radar {
+  display: block;
+  width: 168px;
+  height: 168px;
+  margin: 0 auto;
+  font-family: inherit;
+}
+.t-radar .grid { fill: none; stroke: var(--line); stroke-dasharray: 3 4; }
+.t-radar .zone { fill: var(--brand-soft); stroke: var(--brand); stroke-width: 1.5; }
+.t-radar .center { fill: var(--brand); }
+.t-radar .acc { stroke: none; opacity: 0.18; }
+.t-radar .acc.in { fill: var(--ok); }
+.t-radar .acc.out { fill: var(--bad); }
+.t-radar .me { stroke: var(--bg-elev, #fff); stroke-width: 2; }
+.t-radar .me.in { fill: var(--ok); }
+.t-radar .me.out { fill: var(--bad); }
+.t-radar text { font-size: 10.5px; fill: var(--ink-3); font-weight: 600; }
+.t-geo-me {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  font-weight: 650;
+  text-align: center;
+}
+.t-geo-me.in { background: var(--ok-soft); color: var(--ok); }
+.t-geo-me.out { background: var(--bad-soft); color: var(--bad); }
+.t-geo-coords { display: flex; gap: 8px; }
+.t-geo-coords .t-input { flex: 1; min-width: 0; text-align: left; }
+.t-geo-coords .t-btn { flex-shrink: 0; white-space: nowrap; }
+.t-geo-hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+.t-geo-form .t-geo-link,
+.t-geo-hint .t-geo-link {
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--brand);
+  text-decoration: underline;
+}
+.t-range {
+  width: 100%;
+  accent-color: var(--brand);
+}
+.t-btn.danger-text { color: var(--bad); }
+.t-geo .t-actions .t-btn { white-space: nowrap; padding-inline: 12px; }

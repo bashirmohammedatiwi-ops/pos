@@ -233,7 +233,8 @@ function createTeam(ctx) {
     if (sub === 'leave' || /^leave\//.test(sub) || /^staff\/\d+\/weekly-off$/.test(sub)) return 'approveLeave';
     if (/^mgr-attend(\/|$)/.test(sub)) return 'viewManagers';
     if (/^attend\/(board|log|summary|hours)$/.test(sub) || sub === 'roster' || (sub === 'attend/settings' && method === 'GET') || (sub === 'networks/probe' && method === 'GET')) return 'viewAttendance';
-    if (/^attend\//.test(sub) || /^networks/.test(sub) || /^staff\/\d+\/shift$/.test(sub)) return 'editAttendance';
+    if (sub === 'sites' && method === 'GET') return 'viewAttendance';
+    if (/^attend\//.test(sub) || /^networks/.test(sub) || /^sites/.test(sub) || /^staff\/\d+\/shift$/.test(sub)) return 'editAttendance';
     if ((sub === 'posts' && method !== 'GET') || /^posts\/\d+$/.test(sub) || sub === 'notify') return 'sendPosts';
     if (sub === 'chat/groups' || /^chat\/groups\//.test(sub)) return 'manageChat';
     if (/^product-images\//.test(sub) && method !== 'GET') return 'admin';

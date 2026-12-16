@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { isNative } from '../../config';
 import { deviceInfo } from '../../team';
 import { Badge, I, Sheet, Skeleton, clockLabel, toast } from '../kit';
 import {
@@ -7,12 +8,13 @@ import {
   haptic,
   openLocationSettings,
   openWifiSettings,
+  readLocation,
   readWifi,
   scheduleBreakAlarms,
   scheduleShiftReminders,
   type WifiState,
 } from '../native';
-import { attendApi, dateTiny, time12, useLoad, type AttendRec, type AttendState, type HoursSpan } from '../work';
+import { HttpError, attendApi, dateTiny, time12, useLoad, type AttendRec, type AttendState, type GeoPayload, type HoursSpan } from '../work';
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * الحضور والانصراف والاستراحة — من شبكة المحل فقط (يتحقق الخادم من BSSID و IP).
@@ -62,7 +64,7 @@ function useNetwork(enabled: boolean) {
   return { wifi, probe, check };
 }
 
-function NetLine({ wifi, probe, onRetry }: { wifi: WifiState | null; probe: { ok: boolean; network: string | null; viaIp?: boolean; error: string | null } | null; onRetry: () => void }) {
+function NetLine({ wifi, probe, geo, onRetry }: { wifi: WifiState | null; probe: { ok: boolean; network: string | null; viaIp?: boolean; error: string | null } | null; geo?: boolean; onRetry: () => void }) {
   if (wifi?.permission === 'denied')
     return (
       <div className="t-net bad">
@@ -90,7 +92,11 @@ function NetLine({ wifi, probe, onRetry }: { wifi: WifiState | null; probe: { ok
     );
   return (
     <div className="t-net bad">
-      <I.info size={16} /> <span style={{ flex: 1 }}>{probe.error || `${wifi?.ssid ? `${wifi.ssid} — ` : ''}ليست شبكة المحل`}</span>
+      <I.info size={16} />{' '}
+      <span style={{ flex: 1 }}>
+        {probe.error || `${wifi?.ssid ? `${wifi.ssid} — ` : ''}ليست شبكة المحل`}
+        {geo && <small className="t-net-geo">يمكنك التسجيل بموقعك داخل المحل — اضغط زر التسجيل</small>}
+      </span>
       <button type="button" onClick={() => (wifi?.wifiEnabled === false ? void openWifiSettings() : onRetry())}>
         {wifi?.wifiEnabled === false ? 'الواي فاي' : 'إعادة'}
       </button>
@@ -99,6 +105,136 @@ function NetLine({ wifi, probe, onRetry }: { wifi: WifiState | null; probe: { ok
 }
 
 type AttendAction = 'in' | 'out' | 'break/start' | 'break/end';
+
+const ACTION_NAME: Record<AttendAction, string> = { in: 'الحضور', out: 'الانصراف', 'break/start': 'بدء الاستراحة', 'break/end': 'العودة من الاستراحة' };
+
+type GeoStep =
+  | { k: 'idle' }
+  | { k: 'locating'; acc: number | null }
+  | { k: 'sending'; acc: number }
+  | { k: 'fail'; msg: string; fix?: 'perm' | 'gps' | 'retry' };
+
+/**
+ * البديل بموقع الهاتف: يظهر تلقائياً حين يتعذّر التحقق من شبكة المحل والإدارة فعّلت البديل.
+ * يحدّد الموقع بدقة عالية ويرسله، والخادم يتحقق (المسافة، الدقة، الحداثة، المواقع الوهمية).
+ */
+export function GeoPunch({
+  req,
+  maxAcc,
+  onClose,
+  send,
+}: {
+  req: { action: AttendAction; reason: string } | null;
+  maxAcc: number;
+  onClose: () => void;
+  send: (action: AttendAction, geo: GeoPayload) => Promise<void>;
+}) {
+  const [step, setStep] = useState<GeoStep>({ k: 'idle' });
+  const last = useRef<{ action: AttendAction; reason: string }>({ action: 'in', reason: '' });
+  if (req) last.current = req;
+  const { action, reason } = last.current;
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    if (req) setStep({ k: 'idle' });
+    return () => {
+      alive.current = false;
+    };
+  }, [req]);
+  const busy = step.k === 'locating' || step.k === 'sending';
+
+  async function go() {
+    if (busy) return;
+    haptic('tap');
+    setStep({ k: 'locating', acc: null });
+    const r = await readLocation({ timeoutMs: 15000, goodAccuracy: Math.min(20, maxAcc), onProgress: acc => alive.current && setStep({ k: 'locating', acc }) });
+    if (!alive.current) return;
+    if ('error' in r) {
+      haptic('error');
+      const m: Record<typeof r.error, GeoStep> = {
+        denied: { k: 'fail', fix: 'perm', msg: isNative() ? 'اسمح للتطبيق بالوصول إلى الموقع («أثناء استخدام التطبيق»).' : 'اسمح للموقع بمعرفة مكانك: اضغط على رمز القفل بجانب العنوان ← الأذونات ← الموقع ← سماح.' },
+        off: { k: 'fail', fix: 'gps', msg: 'خدمة الموقع (GPS) مطفأة في الهاتف — شغّلها ثم أعد المحاولة.' },
+        timeout: { k: 'fail', fix: 'retry', msg: 'لم نتمكن من تحديد موقعك. اقترب من باب المحل أو نافذة وأعد المحاولة.' },
+        unsupported: { k: 'fail', msg: 'هذا المتصفح لا يدعم تحديد الموقع — استخدم Chrome أو Safari.' },
+        insecure: { k: 'fail', msg: 'تحديد الموقع يعمل من الرابط الآمن فقط (https://team.deemaalhayat.com).' },
+      };
+      setStep(m[r.error]);
+      return;
+    }
+    const fix = r.fix;
+    if (fix.mocked) {
+      haptic('error');
+      setStep({ k: 'fail', msg: 'الهاتف يستخدم موقعاً وهمياً — أطفئ تطبيقات تغيير الموقع ثم أعد المحاولة.' });
+      return;
+    }
+    setStep({ k: 'sending', acc: fix.accuracy });
+    try {
+      await send(action, fix);
+    } catch (e) {
+      if (!alive.current) return;
+      haptic('error');
+      setStep({ k: 'fail', fix: 'retry', msg: e instanceof Error ? e.message : 'تعذّر التسجيل' });
+    }
+  }
+
+  const accLine = (acc: number | null) => (acc == null ? 'جارٍ تحديد موقعك…' : `الدقة الحالية ±${acc} م${acc > maxAcc ? ' — ننتظر دقة أفضل' : ''}`);
+  return (
+    <Sheet open={!!req} onClose={() => !busy && onClose()}>
+      <div className="t-confirm t-geo">
+        <span className={`t-geo-pulse ${busy ? 'on' : ''} ${step.k === 'fail' ? 'bad' : ''}`}>
+          <I.pin size={26} filled />
+        </span>
+        <h3>تسجيل {ACTION_NAME[action]} بالموقع</h3>
+        <p className="why">
+          <I.info size={14} /> تعذّر التحقق من شبكة المحل: {reason}
+        </p>
+        {step.k === 'idle' && (
+          <p>
+            يمكنك التسجيل بموقع هاتفك وأنت داخل المحل. سيُحدَّد موقعك بدقة عالية ويُحفظ مع التسجيل، ويظهر للإدارة أنه تمّ بالموقع.
+          </p>
+        )}
+        {step.k === 'locating' && (
+          <div className="t-geo-status">
+            <span className="spinner" /> {accLine(step.acc)}
+          </div>
+        )}
+        {step.k === 'sending' && (
+          <div className="t-geo-status">
+            <span className="spinner" /> جارٍ التسجيل (دقة ±{step.acc} م)…
+          </div>
+        )}
+        {step.k === 'fail' && <p className="warn">{step.msg}</p>}
+        <div className="t-actions">
+          <button type="button" className="t-btn plain press" disabled={busy} onClick={onClose}>
+            إلغاء
+          </button>
+          {step.k === 'fail' && step.fix === 'perm' && isNative() ? (
+            <button type="button" className="t-btn press" onClick={() => void allowLocation().then(ok => ok && void go())}>
+              السماح بالموقع
+            </button>
+          ) : step.k === 'fail' && step.fix === 'gps' && isNative() ? (
+            <button type="button" className="t-btn press" onClick={() => void openLocationSettings()}>
+              تشغيل الموقع
+            </button>
+          ) : (
+            <button type="button" className="t-btn press" disabled={busy} onClick={() => void go()}>
+              {busy ? <span className="spinner" /> : step.k === 'fail' ? 'إعادة المحاولة' : (
+                <>
+                  <I.pin size={18} /> سجّل بموقعي
+                </>
+              )}
+            </button>
+          )}
+        </div>
+        {step.k === 'fail' && step.fix === 'gps' && isNative() && (
+          <button type="button" className="t-geo-link" onClick={() => void go()}>
+            شغّلته — أعد المحاولة
+          </button>
+        )}
+      </div>
+    </Sheet>
+  );
+}
 
 /** رسالة تأكيد قبل كل حركة دوام: الضغطة الخاطئة لا تُسجَّل */
 function ConfirmPunch({ action, data, onCancel, onConfirm }: { action: AttendAction | null; data: AttendState; onCancel: () => void; onConfirm: (a: AttendAction) => void }) {
@@ -143,6 +279,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
   const { data, err, reload, setData } = useLoad(() => attendApi.state(), ['attend']);
   const [busy, setBusy] = useState('');
   const [ask, setAsk] = useState<AttendAction | null>(null);
+  const [geoAsk, setGeoAsk] = useState<{ action: AttendAction; reason: string } | null>(null);
   const net = useNetwork(!!data && (!data.attendance?.checkOut || !!data.openBreak));
   const ob = data?.openBreak ?? null;
   useTick(!!data?.attendance && !data.attendance.checkOut);
@@ -191,9 +328,33 @@ export function AttendCard({ compact }: { compact?: boolean }) {
       }
       const dev = await deviceInfo();
       const next = await attendApi.act(action, w.bssid, dev.deviceId);
-      setData(next);
-      haptic('success');
-      toast(
+      done(action, next);
+    } catch (e) {
+      haptic('error');
+      // الشبكة لم تتحقق والإدارة فعّلت البديل: نعرض التسجيل بالموقع بدل رسالة خطأ فقط
+      if (e instanceof HttpError && e.code === 'network' && (e.geo || data?.network.geo)) setGeoAsk({ action, reason: e.message });
+      else toast(e instanceof Error ? e.message : 'تعذر التسجيل');
+      void net.check();
+    } finally {
+      setBusy('');
+    }
+  }
+
+  /** التسجيل بالموقع (من نافذة البديل): الخطأ يبقى داخل النافذة لتُعاد المحاولة */
+  async function actGeo(action: AttendAction, geo: GeoPayload) {
+    const w = net.wifi;
+    const dev = await deviceInfo();
+    const next = await attendApi.act(action, w?.bssid ?? null, dev.deviceId, geo);
+    setGeoAsk(null);
+    done(action, next, true);
+  }
+
+  function done(action: AttendAction, next: AttendState, viaGeo = false) {
+    setData(next);
+    haptic('success');
+    const how = viaGeo ? ' (بالموقع)' : '';
+    toast(
+      (
         action === 'in'
           ? data?.attendance?.checkOut
             ? 'أهلاً بعودتك — استُؤنفت ساعاتك'
@@ -206,15 +367,8 @@ export function AttendCard({ compact }: { compact?: boolean }) {
             ? 'سُجّل انصرافك — شكراً لجهودك'
             : action === 'break/start'
               ? `بدأت استراحتك — ${next.openBreak?.plannedMinutes ?? ''} دقيقة`
-              : 'أهلاً بعودتك',
-      );
-    } catch (e) {
-      haptic('error');
-      toast(e instanceof Error ? e.message : 'تعذر التسجيل');
-      void net.check();
-    } finally {
-      setBusy('');
-    }
+              : 'أهلاً بعودتك') + how,
+    );
   }
 
   if (err && !data)
@@ -238,10 +392,12 @@ export function AttendCard({ compact }: { compact?: boolean }) {
       <I.info size={16} /> خادم الفريق بحاجة إلى تحديث — لن يعمل تسجيل الحضور حتى تحدّثه الإدارة
     </div>
   ) : (
-    <NetLine wifi={net.wifi} probe={net.probe} onRetry={() => void net.check()} />
+    <NetLine wifi={net.wifi} probe={net.probe} geo={!!data.network.geo} onRetry={() => void net.check()} />
   );
 
   const confirmEl = (
+    <>
+    <GeoPunch req={geoAsk} maxAcc={data.network.geoMaxAccuracy ?? 60} onClose={() => setGeoAsk(null)} send={actGeo} />
     <ConfirmPunch
       action={ask}
       data={data}
@@ -251,6 +407,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
         void act(a);
       }}
     />
+    </>
   );
 
   // في استراحة: عداد تنازلي حي
@@ -301,7 +458,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
     return (
       <section className="t-attend live">
         <div className="row">
-          <span className="label">في الدوام منذ {clockLabel(a.checkIn)}</span>
+          <span className="label">في الدوام منذ {clockLabel(a.checkIn)}{a.inMethod === 'geo' ? ' · بالموقع' : ''}</span>
           <span className="t-chip-glass up">بالساعات</span>
         </div>
         <div className="clock num ltr" style={{ marginTop: 8, textAlign: 'right' }}>
@@ -344,7 +501,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
     return (
       <section className="t-attend live">
         <div className="row">
-          <span className="label">في الدوام منذ {clockLabel(a.checkIn)}</span>
+          <span className="label">في الدوام منذ {clockLabel(a.checkIn)}{a.inMethod === 'geo' ? ' · بالموقع' : ''}</span>
           {otNow > 0 ? (
             <span className="t-chip-glass up">أوفر تايم {dur(otNow)}</span>
           ) : a.outsideShift ? (
@@ -429,7 +586,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
           )}
         </div>
         <p className="muted" style={{ marginTop: 10, fontSize: 12.5 }}>
-          حضور {clockLabel(a.checkIn)} · انصراف {clockLabel(a.checkOut)}
+          حضور {clockLabel(a.checkIn)}{a.inMethod === 'geo' ? ' (بالموقع)' : ''} · انصراف {clockLabel(a.checkOut)}{a.outMethod === 'geo' ? ' (بالموقع)' : ''}
           {a.overMinutes ? ` · تجاوز استراحة ${a.overMinutes} د` : ''}
           {a.overtimeMinutes && a.lateMinutes ? ` · تأخير ${dur(a.lateMinutes)}` : ''}
         </p>
@@ -440,7 +597,8 @@ export function AttendCard({ compact }: { compact?: boolean }) {
   // لم يحضر بعد — أو خرج وصاحب الساعات قد يعود
   const off = data.day?.off && !s.hourly;
   const weekHours = data.hours ? hhmm(data.hours.week.minutes) : '0:00';
-  const noNets = !data.network.configured && data.network.enforced;
+  const noNets = !data.network.configured && data.network.enforced && !data.network.geo;
+  const where = data.network.geo ? 'من واي فاي المحل أو بالموقع' : 'من واي فاي المحل';
   // الرئيسية: بطاقة أفقية مختصرة (الزر الدائري الكبير في «دوامي»)
   if (compact)
     return (
@@ -448,7 +606,7 @@ export function AttendCard({ compact }: { compact?: boolean }) {
         <div className="info">
           <span className="label">{s.hourly ? (a ? `عملت اليوم ${hhmm(a.workedMinutes)}` : 'دوامك بالساعات') : off ? 'اليوم عطلتك' : 'لم تسجّل حضورك بعد'}</span>
           <b className="num ltr">{s.hourly ? weekHours : `${s.start} – ${s.end}`}</b>
-          <small>{noNets ? 'البصمة تُفعَّل حين تضيف الإدارة واي فاي المحل' : s.hourly ? 'ساعات هذا الأسبوع · من واي فاي المحل' : `استراحة ${s.breakMinutes} د · من واي فاي المحل`}</small>
+          <small>{noNets ? 'البصمة تُفعَّل حين تضيف الإدارة واي فاي المحل' : s.hourly ? `ساعات هذا الأسبوع · ${where}` : `استراحة ${s.breakMinutes} د · ${where}`}</small>
         </div>
         {!noNets && (
           <button type="button" className="t-punch-mini press" disabled={!!busy} onClick={() => askFor('in')} aria-label="تسجيل الحضور">
@@ -585,6 +743,7 @@ export function AttendHistory() {
                 {clockLabel(r.checkIn)} – {r.checkOut ? clockLabel(r.checkOut) : '—'}
                 {r.breakMinutes ? ` · ${hourly ? 'خروج' : 'استراحة'} ${r.breakMinutes} د` : ''}
                 {r.autoClosed ? ' · إغلاق تلقائي' : ''}
+                {r.inMethod === 'geo' || r.outMethod === 'geo' ? ' · بالموقع' : ''}
                 {r.edited ? ' · معدّل' : ''}
               </div>
             </div>

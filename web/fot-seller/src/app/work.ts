@@ -264,9 +264,14 @@ export const shortDay = (weekday: string) => SHORT_DAY[weekday] ?? weekday;
 /* ═════════════ الطلبات ═════════════ */
 export class HttpError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** رمز الخطأ من الخادم (network/device…) وحالة البديل بالموقع إن وُجد */
+  code?: string;
+  geo?: 'available' | 'rejected';
+  constructor(message: string, status: number, extra?: { code?: string; geo?: 'available' | 'rejected' }) {
     super(message);
     this.status = status;
+    this.code = extra?.code;
+    this.geo = extra?.geo;
   }
 }
 
@@ -295,7 +300,8 @@ async function call<T>(role: Role, path: string, init?: { method?: string; body?
   }
   if (!res.ok) {
     if (res.status === 404 && !(body as { error?: string })?.error) throw new HttpError('الخادم لا يدعم هذه الميزة بعد — حدّث الـ VPS', 404);
-    throw new HttpError((body as { error?: string })?.error || 'تعذر الاتصال', res.status);
+    const b = body as { error?: string; code?: string; geo?: 'available' | 'rejected' } | null;
+    throw new HttpError(b?.error || 'تعذر الاتصال', res.status, { code: b?.code, geo: b?.geo });
   }
   if (body === null && text.trimStart().startsWith('<')) throw new HttpError('الخادم لا يدعم هذه الميزة بعد — حدّث الـ VPS', 404);
   return cleanNames(body as T);
@@ -622,6 +628,10 @@ export interface MgrSession {
   edited: boolean;
   editedBy?: string | null;
   note?: string | null;
+  inMethod?: AttendMethod | null;
+  outMethod?: AttendMethod | null;
+  inGeo?: AttendGeo | null;
+  outGeo?: AttendGeo | null;
 }
 export interface MgrDay {
   date: string;
@@ -644,7 +654,7 @@ export interface MgrSelf {
   lastWeek: MgrSpan;
   month: MgrSpan;
   days: MgrDay[];
-  network: { enforced: boolean; configured: boolean; needsBssid: boolean };
+  network: AttendNet;
 }
 export interface MgrReportRow {
   managerId: number;
@@ -669,7 +679,7 @@ export interface MgrReport {
 }
 export const managerSelfApi = {
   state: () => call<MgrSelf>('manager', '/api/team/m/self-attend'),
-  act: (action: 'in' | 'out', bssid?: string | null) => call<MgrSelf>('manager', `/api/team/m/self-attend/${action}`, { method: 'POST', body: { bssid, client: CLIENT } }),
+  act: (action: 'in' | 'out', bssid?: string | null, geo?: GeoPayload) => call<MgrSelf>('manager', `/api/team/m/self-attend/${action}`, { method: 'POST', body: { bssid, client: CLIENT, ...(geo ? { geo } : {}) } }),
   report: (from: string, to: string) => call<MgrReport>('manager', `/api/team/m/mgr-attend?from=${from}&to=${to}`),
   save: (b: { managerId?: number; checkIn?: string; checkOut?: string | null; note?: string }, id?: number) =>
     call<MgrSession>('manager', id ? `/api/team/m/mgr-attend/${id}` : '/api/team/m/mgr-attend/manual', { method: id ? 'PUT' : 'POST', body: b }),
@@ -677,6 +687,38 @@ export const managerSelfApi = {
 };
 
 /* ═════════════ الحضور والاستراحة ═════════════ */
+/** تحقق الحضور: الشبكة، و geo = البديل بموقع الهاتف مفعّل (وفيه موقع للمحل) */
+export interface AttendNet {
+  enforced: boolean;
+  configured: boolean;
+  needsBssid: boolean;
+  geo?: boolean;
+  geoMaxAccuracy?: number;
+}
+export type AttendMethod = 'network' | 'geo';
+/** الموقع المحفوظ مع تسجيل تمّ بالموقع */
+export interface AttendGeo {
+  lat: number;
+  lng: number;
+  acc: number | null;
+  dist?: number;
+  siteId?: number;
+  siteName?: string;
+  radius?: number;
+}
+/** موقع المحل للتسجيل البديل */
+export interface ShopSite {
+  id: number;
+  name: string;
+  lat: number;
+  lng: number;
+  radius: number;
+  isActive: boolean;
+  createdBy?: string | null;
+  createdAt: string;
+}
+/** حقول الموقع المرسلة مع الطلب */
+export type GeoPayload = { lat: number; lng: number; accuracy: number; ageMs: number; mocked?: boolean };
 export interface BreakRec {
   id: number;
   startAt: string;
@@ -694,6 +736,11 @@ export interface AttendRec {
   autoClosed: boolean;
   /** سجّل حضوره خارج وقت دوامه */
   outsideShift?: boolean;
+  /** طريقة التحقق عند الحضور/الانصراف */
+  inMethod?: AttendMethod | null;
+  outMethod?: AttendMethod | null;
+  inGeo?: AttendGeo | null;
+  outGeo?: AttendGeo | null;
   edited: boolean;
   note?: string | null;
   workedMinutes: number;
@@ -754,7 +801,7 @@ export interface AttendState {
   breakLeftMinutes: number;
   breaksLeft: number;
   history: AttendRec[];
-  network: { enforced: boolean; configured: boolean; needsBssid: boolean };
+  network: AttendNet;
   breakWarnMinutes?: number;
   /** الأوفر تايم هذا الشهر — null إن لم يكن مفعّلاً للموظف */
   overtime?: { monthMinutes: number; days: number; rate: number | null; pay: number | null } | null;
@@ -807,6 +854,9 @@ export interface AttendSettings {
   earlyMinutes: number;
   autoCloseHours: number;
   breakWarnMinutes: number;
+  geoFallback?: boolean;
+  geoMaxAccuracy?: number;
+  geoNotify?: boolean;
 }
 
 /** طلب واحد جارٍ: شاشة «دوامي» تطلب الحالة من عدة بطاقات في اللحظة نفسها */
@@ -823,14 +873,18 @@ export const attendApi = {
   state: () => (attendInflight ??= call<AttendState>('staff', '/api/team/attend').finally(() => (attendInflight = null))),
   month: (month: string) => call<MyMonthData>('staff', `/api/team/attend/month?month=${month}`),
   probe: (bssid?: string | null) =>
-    call<{ ok: boolean; ip: string; network: string | null; viaIp?: boolean; error: string | null }>('staff', `/api/team/attend/probe?${new URLSearchParams({ ...(bssid ? { bssid } : {}), ...(CLIENT ? { client: CLIENT } : {}) })}`),
-  act: (action: 'in' | 'out' | 'break/start' | 'break/end', bssid?: string | null, deviceId?: string) =>
-    call<AttendState>('staff', `/api/team/attend/${action}`, { method: 'POST', body: { bssid, deviceId, client: CLIENT } }),
+    call<{ ok: boolean; ip: string; network: string | null; viaIp?: boolean; error: string | null; geo?: boolean }>('staff', `/api/team/attend/probe?${new URLSearchParams({ ...(bssid ? { bssid } : {}), ...(CLIENT ? { client: CLIENT } : {}) })}`),
+  act: (action: 'in' | 'out' | 'break/start' | 'break/end', bssid?: string | null, deviceId?: string, geo?: GeoPayload) =>
+    call<AttendState>('staff', `/api/team/attend/${action}`, { method: 'POST', body: { bssid, deviceId, client: CLIENT, ...(geo ? { geo } : {}) } }),
 };
 export const managerAttendApi = {
   board: () => call<Board>('manager', '/api/team/m/attend/board'),
   log: (from: string, to: string, staffId?: number) => call<AttendRec[]>('manager', `/api/team/m/attend/log?from=${from}&to=${to}${staffId ? `&staffId=${staffId}` : ''}`),
-  settings: () => call<{ settings: AttendSettings; networks: ShopNetwork[]; shopIp?: { ip: string; at: string } | null }>('manager', '/api/team/m/attend/settings'),
+  settings: () => call<{ settings: AttendSettings; networks: ShopNetwork[]; sites?: ShopSite[]; shopIp?: { ip: string; at: string } | null }>('manager', '/api/team/m/attend/settings'),
+  saveSettings: (b: Partial<AttendSettings>) => call<AttendSettings>('manager', '/api/team/m/attend/settings', { method: 'PUT', body: b }),
+  saveSite: (b: { name: string; lat: number; lng: number; radius: number; isActive?: boolean }, id?: number) =>
+    call<ShopSite>('manager', id ? `/api/team/m/sites/${id}` : '/api/team/m/sites', { method: id ? 'PUT' : 'POST', body: b }),
+  deleteSite: (id: number) => call<{ ok: true }>('manager', `/api/team/m/sites/${id}`, { method: 'DELETE' }),
   capture: (b: { bssid?: string | null; ssid?: string | null; name?: string; ipOnly?: boolean; withIp?: boolean }) => call<ShopNetwork>('manager', '/api/team/m/networks/capture', { method: 'POST', body: b }),
   probe: (bssid?: string | null) =>
     call<{ ok: boolean; ip: string; bssid?: string | null; network: string | null; error: string | null }>('manager', `/api/team/m/networks/probe?${new URLSearchParams({ ...(bssid ? { bssid } : {}), ...(CLIENT ? { client: CLIENT } : {}) })}`),

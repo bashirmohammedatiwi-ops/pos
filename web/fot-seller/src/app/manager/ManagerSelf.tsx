@@ -3,8 +3,8 @@ import { Link } from 'react-router-dom';
 import { Badge, ErrorLine, I, Screen, Segmented, Sheet, Skeleton, clockLabel, toast } from '../kit';
 import { haptic, readWifi } from '../native';
 import { BackBtn } from '../parts';
-import { hhmm } from '../screens/Attend';
-import { byName, dateTiny, getManagerMe, managerSelfApi, shortDay, useLoad, usePerms, type MgrDay, type MgrReportRow, type MgrSelf, type MgrSession } from '../work';
+import { GeoPunch, hhmm } from '../screens/Attend';
+import { HttpError, byName, dateTiny, getManagerMe, managerSelfApi, shortDay, useLoad, usePerms, type MgrDay, type MgrReportRow, type MgrSelf, type MgrSession, type GeoPayload } from '../work';
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * بصمة المدراء — بالساعات: دخول وخروج (أكثر من مرة في اليوم)، بلا وردية ولا تأخير.
@@ -208,6 +208,7 @@ export function SelfAttendCard({ link = true }: { link?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [ask, setAsk] = useState<'in' | 'out' | null>(null);
   const [fail, setFail] = useState('');
+  const [geoAsk, setGeoAsk] = useState<{ action: 'in' | 'out'; reason: string } | null>(null);
   const lastAsk = useRef<'in' | 'out'>('in');
   if (ask) lastAsk.current = ask;
   // العداد يتبع ساعة الخادم حتى لو كانت ساعة الهاتف خاطئة
@@ -224,17 +225,30 @@ export function SelfAttendCard({ link = true }: { link?: boolean }) {
     try {
       const w = await readWifi();
       const next = await managerSelfApi.act(action, w.bssid);
-      setData(next);
-      haptic('success');
-      toast(action === 'in' ? 'سُجّل حضورك — بدأت ساعاتك' : `سُجّل انصرافك — اليوم ${hhmm(next.todayMinutes)} ساعة`);
+      done(action, next);
     } catch (e) {
       haptic('error');
       const msg = e instanceof Error ? e.message : 'تعذر التسجيل';
-      setFail(msg);
-      toast(msg);
+      // الشبكة لم تتحقق والبديل مفعّل: التسجيل بالموقع
+      if (e instanceof HttpError && e.code === 'network' && (e.geo || data?.network.geo)) setGeoAsk({ action, reason: msg });
+      else {
+        setFail(msg);
+        toast(msg);
+      }
     } finally {
       setBusy(false);
     }
+  }
+  async function actGeo(action: 'in' | 'out', geo: GeoPayload) {
+    const w = await readWifi();
+    const next = await managerSelfApi.act(action, w.bssid, geo);
+    setGeoAsk(null);
+    done(action, next, ' (بالموقع)');
+  }
+  function done(action: 'in' | 'out', next: MgrSelf, how = '') {
+    setData(next);
+    haptic('success');
+    toast((action === 'in' ? 'سُجّل حضورك — بدأت ساعاتك' : `سُجّل انصرافك — اليوم ${hhmm(next.todayMinutes)} ساعة`) + how);
   }
 
   // خادم أقدم لا يعرف بصمة المدراء: لا بطاقة
@@ -285,6 +299,7 @@ export function SelfAttendCard({ link = true }: { link?: boolean }) {
         </button>
       </div>
       {fail && <div className="err">{fail}</div>}
+      <GeoPunch req={geoAsk} maxAcc={data.network.geoMaxAccuracy ?? 60} onClose={() => setGeoAsk(null)} send={(a, g) => actGeo(a as 'in' | 'out', g)} />
 
       <Sheet open={!!ask} onClose={() => setAsk(null)}>
         <div className="t-confirm">

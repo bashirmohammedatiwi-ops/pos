@@ -7,6 +7,7 @@ import { dur, hhmm } from '../screens/Attend';
 import { dateShort, dateTiny, managerAttendApi, relTime, useLoad, usePerms, type AttendRec, type BoardRow, type BoardStatus, type ShopNetwork } from '../work';
 import { KIND_LABEL } from '../../team';
 import { AttendStats } from './ManagerHome';
+import { GeoSites } from './GeoSites';
 
 /* ─────────────────────────────────────────────────────────────────────────────
  * المدير: لوحة الحضور الحيّة (من في الدوام، في استراحة، متأخر، غائب)،
@@ -59,8 +60,9 @@ function line(r: BoardRow) {
   const ob = a?.breaks.find(b => !b.endAt);
   if (r.status === 'break' && ob) return `في استراحة · باقي ${Math.max(0, Math.ceil((Date.parse(ob.endsAt) - Date.now()) / 60_000))} د`;
   if (r.status === 'over' && ob) return `تجاوز الاستراحة ${Math.max(0, Math.floor((Date.now() - Date.parse(ob.endsAt)) / 60_000))} دقيقة`;
-  if (a && r.status === 'in') return `حضر ${clockLabel(a.checkIn)}${a.outsideShift ? ` · دوامه ⁦${r.shift.start}–${r.shift.end}⁩` : a.lateMinutes ? ` · متأخر ${dur(a.lateMinutes)}` : ''}`;
-  if (a && r.status === 'out') return `${clockLabel(a.checkIn)} – ${clockLabel(a.checkOut)} · ${hhmm(a.workedMinutes)} ساعة`;
+  const geo = a?.inMethod === 'geo' ? ` · بالموقع${a.inGeo?.dist != null ? ` (${a.inGeo.dist} م)` : ''}` : '';
+  if (a && r.status === 'in') return `حضر ${clockLabel(a.checkIn)}${geo}${a.outsideShift ? ` · دوامه ⁦${r.shift.start}–${r.shift.end}⁩` : a.lateMinutes ? ` · متأخر ${dur(a.lateMinutes)}` : ''}`;
+  if (a && r.status === 'out') return `${clockLabel(a.checkIn)} – ${clockLabel(a.checkOut)} · ${hhmm(a.workedMinutes)} ساعة${a.inMethod === 'geo' || a.outMethod === 'geo' ? ' · بالموقع' : ''}`;
   if (r.joined === false && !a && r.status !== 'off') return 'لم يدخل التطبيق بعد';
   if (r.status === 'hourly') return 'دوام بالساعات — غير موجود الآن';
   if (r.status === 'off') return r.day?.reason === 'weekly' ? 'عطلة أسبوعية' : 'في إجازة';
@@ -327,6 +329,8 @@ function StaffAttendSheet({ row, onClose, onChanged }: { row: BoardRow | null; o
                       <div className="sub">
                         {clockLabel(r.checkIn)} – {r.checkOut ? clockLabel(r.checkOut) : '—'}
                         {r.autoClosed ? ' · تلقائي' : ''}
+                        {r.inMethod === 'geo' ? ` · حضور بالموقع${r.inGeo?.dist != null ? ` ${r.inGeo.dist} م` : ''}` : ''}
+                        {r.outMethod === 'geo' ? ` · انصراف بالموقع${r.outGeo?.dist != null ? ` ${r.outGeo.dist} م` : ''}` : ''}
                         {r.edited ? ' · معدّل' : ''}
                       </div>
                     </div>
@@ -535,7 +539,7 @@ export function MNetworks() {
 
   const s = data?.settings;
   return (
-    <Screen title="شبكات المحل" subtitle="البصمة مسموحة من هذه الشبكات فقط" start={<BackBtn to="/m/more" />} onRefresh={reload}>
+    <Screen title="شبكات المحل" subtitle="البصمة من شبكة المحل، وبالموقع عند تعذّرها" start={<BackBtn to="/m/more" />} onRefresh={reload}>
       <section className="t-attend live">
         <span className="label">شبكتك الآن</span>
         <div style={{ marginTop: 6, fontSize: 18, fontWeight: 700 }}>{wifi?.ssid || (wifi?.permission === 'denied' ? 'لا إذن بالموقع' : 'غير معروفة')}</div>
@@ -600,6 +604,8 @@ export function MNetworks() {
         )}
       </section>
 
+      <GeoSites sites={data?.sites} settings={data?.settings} canEdit={!!perms.editAttendance} onChanged={() => void reload()} />
+
       {s && (
         <section className="t-section">
           <div className="t-section-head">
@@ -609,6 +615,7 @@ export function MNetworks() {
           <div className="t-list flat t-card">
             {[
               ['الإلزام بشبكة المحل', s.enforceNetwork ? 'مفعّل' : 'متوقف'],
+              ['البديل بالموقع', s.geoFallback ? `مفعّل · دقة ±${s.geoMaxAccuracy ?? 60} م` : 'متوقف'],
               ['الدوام الافتراضي', `${s.shiftStart} – ${s.shiftEnd}`],
               ['الاستراحة اليومية', `${s.breakMinutes} دقيقة · ${s.maxBreaks} مرات`],
               ['مهلة التأخير', `${s.graceMinutes} دقيقة`],
