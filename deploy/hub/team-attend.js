@@ -119,6 +119,14 @@ const net24 = ip => {
   return p.length === 4 ? p.slice(0, 3).join('.') : null;
 };
 const SHOP_IP_FRESH_MS = 30 * 60_000;
+/* سيرفر المحل يزامن كل دقيقة تقريباً: صمته أكثر من هذا يعني أنه مطفأ، فلا يُعرف العنوان الجديد إن بدّله المزوّد */
+const SERVER_SILENT_MS = 3 * 60_000;
+/* العنوان المعروف نفسه يبقى مقبولاً بعد إطفاء سيرفر المحل (انصراف آخر الليل، حضور الصباح إن لم يتبدل) */
+const SHOP_IP_KEEP_MS = 14 * 3600_000;
+/* بعد عودة السيرفر: مهلة قبل اعتبار التسجيل المعلّق غير مطابق (قد تصل عدة عناوين متتابعة) */
+const PENDING_GRACE_MS = 15 * 60_000;
+/* شبكات تخفي عنوان الهاتف: iCloud Private Relay و WARP. للرسالة فقط — لا تُقبل ولا تُرفض بسببها */
+const RELAY = /^(104\.28\.|172\.2(2[4-9]|3\d)\.|146\.75\.|140\.248\.)/;
 const PRIVATE = /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fc|fd)/;
 /** عنوان المرسل الحقيقي: نثق بترويسة البوابة فقط إذا جاء الطلب من شبكة Docker الداخلية. */
 function clientIp(req) {
@@ -404,8 +412,22 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       return null;
     }
   }
+  let lastSync = 0; // آخر اتصال من سيرفر المحل
+  let aliveSince = 0; // بداية الاتصال المتواصل الحالي
+  /** سيرفر المحل صامت (مطفأ أو بلا إنترنت)؟ بعد إعادة تشغيل الخادم نعتمد آخر وقت محفوظ. */
+  function serverSilent() {
+    const info = shopIp();
+    const last = Math.max(lastSync, info ? Date.parse(info.at) || 0 : 0);
+    return Date.now() - last > SERVER_SILENT_MS;
+  }
   function noteShopIp(ip, source) {
     if (!ip || PRIVATE.test(ip) || ipToInt(ip) == null) return;
+    if (source === 'sync') {
+      const t = Date.now();
+      if (t - lastSync > SERVER_SILENT_MS) aliveSince = t;
+      lastSync = t;
+      settlePending(ip, true);
+    }
     const cur = shopIp();
     // كتابة عند التغيّر، أو كل 10 دقائق لتحديث «آخر ظهور»
     if (cur && cur.ip === ip && Date.now() - Date.parse(cur.at) < 10 * 60_000) return;
@@ -430,12 +452,56 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
   }
   function noteVerifiedIp(ip) {
     if (!ip || PRIVATE.test(ip) || ipToInt(ip) == null) return;
+    settlePending(ip, false);
     const map = verifiedIps();
     const last = map[ip] ? Date.parse(map[ip]) : 0;
     if (Date.now() - last < 10 * 60_000) return;
     map[ip] = now();
     for (const [k, v] of Object.entries(map)) if (Date.now() - Date.parse(v) > VERIFIED_MS) delete map[k];
     db.prepare("INSERT INTO settings (key, value) VALUES ('verified_ips', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(map));
+  }
+
+  /* تسجيل «بانتظار التأكيد»: المزوّد يبدّل عنوان المحل كل يوم، ومن يصل قبل تشغيل سيرفر المحل يأتي من عنوان جديد لا نعرفه بعد.
+     نقبله إن كان من شبكة عناوين المحل، ثم يتأكد وحده حين يصلنا العنوان نفسه من سيرفر المحل (أو من هاتف قرأ نقطة بث المحل).
+     وإن عاد السيرفر بعنوان آخر يُعلَّم «غير مؤكد» ويظهر تنبيهاً في لوحة التحكم (بلا إشعار للمدراء) — فلا يُرفض حاضر ولا يمرّ غائب. */
+  function settlePending(ip, fromServer) {
+    const since = new Date(Date.now() - 36 * 3600_000).toISOString();
+    for (const table of ['attendance', 'manager_attendance']) {
+      const mgr = table === 'manager_attendance';
+      for (const side of ['in', 'out']) {
+        const at = side === 'in' ? 'check_in' : 'check_out';
+        const rows = db.prepare(`SELECT * FROM ${table} WHERE ${side}_method = 'pending' AND ${at} >= ?`).all(since);
+        for (const r of rows) {
+          let to = null;
+          if (r[`${side}_ip`] === ip) to = 'network';
+          else if (fromServer && Date.now() - Math.max(aliveSince, Date.parse(r[at])) > PENDING_GRACE_MS) to = 'unconfirmed';
+          if (!to) continue;
+          db.prepare(`UPDATE ${table} SET ${side}_method = ? WHERE id = ? AND ${side}_method = 'pending'`).run(to, r.id);
+          audit('system', to === 'network' ? 'attend.confirmed' : 'attend.unconfirmed', r.id, { side, ip: r[`${side}_ip`], shop: ip, manager: mgr || undefined });
+          emitManagers(mgr ? 'mattend' : 'attend', mgr ? { managerId: r.manager_id } : { staffId: r.staff_id });
+        }
+      }
+    }
+  }
+
+  /** تنبيهات لوحة التحكم: تسجيلات لم يتأكد أنها من المحل (آخر 14 يوماً) حتى تراجعها الإدارة */
+  function unconfirmedList() {
+    const since = iraqDate(Date.now() - 14 * 86_400_000);
+    const out = [];
+    for (const [kind, table] of [['staff', 'attendance'], ['manager', 'manager_attendance']])
+      for (const r of db.prepare(`SELECT * FROM ${table} WHERE date >= ? AND (in_method = 'unconfirmed' OR out_method = 'unconfirmed')`).all(since))
+        for (const side of ['in', 'out'])
+          if (r[`${side}_method`] === 'unconfirmed')
+            out.push({ kind, id: r.id, side, personId: r.staff_id ?? r.manager_id, name: kind === 'staff' ? getStaff(r.staff_id)?.name ?? null : null, date: r.date, at: side === 'in' ? r.check_in : r.check_out, ip: r[`${side}_ip`] });
+    return out.sort((a, b) => (a.at < b.at ? 1 : -1));
+  }
+  function acceptUnconfirmed(body, actor) {
+    const table = body.kind === 'manager' ? 'manager_attendance' : 'attendance';
+    const side = body.side === 'out' ? 'out' : 'in';
+    const r = db.prepare(`UPDATE ${table} SET ${side}_method = 'manual' WHERE id = ? AND ${side}_method = 'unconfirmed'`).run(Number(body.id));
+    if (!r.changes) return { status: 404, body: { error: 'التنبيه غير موجود أو روجع مسبقاً' } };
+    audit(actor, 'attend.accepted', Number(body.id), { side, kind: body.kind === 'manager' ? 'manager' : 'staff' });
+    return { status: 200, body: { ok: true } };
   }
 
   const netView = n => {
@@ -495,6 +561,14 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const verified = !!verifiedAt && Date.now() - Date.parse(verifiedAt) < VERIFIED_MS && (ip === shop || ipNear);
     // بعض الهواتف (والموقع) لا تقرأ نقطة البث مع أنها على واي فاي المحل: عنوان إنترنت المحل نفسه يكفي حينها
     if (!bssid && s.allowIpOnly && (shopFresh || verified)) return { ok: true, ip, bssid, network: nets.find(n => !n.ip) || null, enforced: true, viaIp: true };
+    // سيرفر المحل مطفأ (صباحاً قبل تشغيله أو ليلاً بعد إطفائه): آخر عنوان معروف يبقى مقبولاً، والعنوان المتبدّل من شبكة المزوّد يُقبل معلّقاً حتى يتأكد
+    if (!bssid && s.allowIpOnly && serverSilent()) {
+      const net = nets.find(n => !n.ip) || null;
+      if (net && ip === shop && Date.now() - Date.parse(shopInfo.at) < SHOP_IP_KEEP_MS) return { ok: true, ip, bssid, network: net, enforced: true, viaIp: true };
+      if (net && ipNear) return { ok: true, ip, bssid, network: net, enforced: true, viaIp: true, pending: true };
+    }
+    if (!bssid && RELAY.test(ip))
+      return { ok: false, ip, bssid, error: 'هاتفك يخفي عنوانه (Private Relay أو VPN) فلا نعرف أنك في المحل. على الآيفون: الإعدادات ← Wi-Fi ← علامة (i) بجانب شبكة المحل ← أطفئ «Limit IP Address Tracking»، وأطفئ أي VPN ثم أعد المحاولة' };
     if (web && !bssid) {
       if (!s.allowIpOnly) return { ok: false, ip, bssid, error: 'التسجيل من الموقع غير مفعّل — سجّل من تطبيق ديما على هاتفك' };
       if (!shop) return { ok: false, ip, bssid, error: 'عنوان إنترنت المحل غير معروف بعد — تأكد أن سيرفر المحل يعمل ثم حاول بعد دقيقة' };
@@ -584,7 +658,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
   /** التحقق من وجود الموظف في المحل: الشبكة أولاً، وإن تعذّرت (والبديل مفعّل) موقع الهاتف. */
   function checkPresence(req, body) {
     const net = checkNetwork(req, body.bssid, body.client);
-    if (net.ok) return { ...net, method: 'network', geo: null };
+    if (net.ok) return { ...net, method: net.pending ? 'pending' : 'network', geo: null };
     const s = settings();
     const geoOn = s.geoFallback && sites().some(x => x.is_active);
     if (!geoOn) return net;
@@ -594,6 +668,11 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     return { ok: true, ip: net.ip, bssid: net.bssid, network: null, enforced: true, method: 'geo', geo: v.geo, netError: net.error };
   }
   const refusal = net => ({ status: 403, body: { error: net.error, code: 'network', geo: net.geoAvailable ? (net.geoRejected ? 'rejected' : 'available') : undefined } });
+  /** رفض الانصراف والاستراحة يُسجَّل أيضاً (كالحضور) ليُعرف سببه */
+  const refused = (s, action, net) => {
+    audit(`staff:${s.id}`, 'attend.refused', null, { action, ip: net.ip, bssid: net.bssid, error: net.error, geo: net.geo ?? undefined });
+    return refusal(net);
+  };
   const geoJson = net => (net.method === 'geo' && net.geo ? JSON.stringify(net.geo) : null);
   const parseGeo = raw => {
     try {
@@ -820,7 +899,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (!a) return { status: 400, body: { error: 'لم تسجّل حضورك اليوم' } };
     if (a.check_out) return { status: 409, body: { error: 'سجّلت انصرافك مسبقاً' } };
     const net = checkPresence(req, body);
-    if (!net.ok) return refusal(net);
+    if (!net.ok) return refused(s, 'out', net);
     const t = now();
     const ob = openBreak(a.id);
     if (ob) closeBreak(ob, t);
@@ -844,7 +923,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (!a || a.check_out) return { status: 400, body: { error: 'سجّل حضورك أولاً' } };
     if (openBreak(a.id)) return { status: 409, body: { error: 'أنت في استراحة الآن' } };
     const net = checkPresence(req, body);
-    if (!net.ok) return refusal(net);
+    if (!net.ok) return refused(s, 'break/start', net);
     const shift = shiftOf(s.id);
     const list = breaksOf(a.id);
     if (list.length >= shift.maxBreaks) return { status: 400, body: { error: `استنفدت عدد الاستراحات اليوم (${shift.maxBreaks})` } };
@@ -861,7 +940,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const b = a ? openBreak(a.id) : null;
     if (!b) return { status: 400, body: { error: 'لست في استراحة' } };
     const net = checkPresence(req, body);
-    if (!net.ok) return refusal(net);
+    if (!net.ok) return refused(s, 'break/end', net);
     const over = closeBreak(b, now());
     audit(`staff:${s.id}`, 'break.end', b.id, { over });
     emitManagers('attend', { staffId: s.id });
@@ -1305,6 +1384,8 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       if (manual) return reply(res, mSave(null, body, actor), open), true;
       return reply(res, req.method === 'DELETE' ? mDelete(Number(idM[1]), actor) : mSave(Number(idM[1]), body, actor), open), true;
     }
+    if (open && req.method === 'GET' && sub === 'attend/unconfirmed') return send(200, unconfirmedList()), true;
+    if (open && req.method === 'POST' && sub === 'attend/unconfirmed/accept') return reply(res, acceptUnconfirmed((await json(req)) || {}, actor), open), true;
     if (req.method === 'GET' && sub === 'attend/board') return send(200, board(allow, showPay)), true;
     if (req.method === 'GET' && sub === 'attend/hours') return send(200, hoursReport(url, allow, showPay)), true;
     if (req.method === 'GET' && sub === 'attend/log') return send(200, log(url, allow)), true;
