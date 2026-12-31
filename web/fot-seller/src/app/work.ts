@@ -758,6 +758,8 @@ export interface Shift {
   start: string;
   end: string;
   breakMinutes: number;
+  /** الاستراحة كما كانت مقررة يوم السجل */
+  plannedBreak?: number;
   maxBreaks: number;
   custom?: boolean;
   overtime?: boolean;

@@ -22,7 +22,7 @@ const vcode = v => v.split('.').reduce((s, n) => s * 1000 + Number(n), 0);
 
 const PUSH_RETRY_MS = [1500, 5000];
 
-function createExtra({ db, ctx, now, audit, dayFor, overtimeOf = () => 0, shiftOf = () => ({}), webPush = null }) {
+function createExtra({ db, ctx, now, audit, dayFor, overtimeOf = () => 0, breakMinutesOf = () => 0, shiftOf = () => ({}), webPush = null }) {
   db.exec('CREATE TABLE IF NOT EXISTS _extra_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
   const MIGRATIONS = [
     `CREATE TABLE app_releases (
@@ -187,12 +187,12 @@ function createExtra({ db, ctx, now, audit, dayFor, overtimeOf = () => 0, shiftO
         let otDays = 0;
         for (const r of list) {
           const bl = byAtt.get(r.id) || [];
-          const bm = bl.reduce((x, b) => x + Math.round(((b.end_at ? Date.parse(b.end_at) : Date.now()) - Date.parse(b.start_at)) / 60_000), 0);
+          const bm = breakMinutesOf(r, bl);
           breakMin += bm;
           over += bl.reduce((x, b) => x + (b.over_minutes || 0), 0);
           const w = Math.max(0, Math.round(((r.check_out ? Date.parse(r.check_out) : Date.now()) - Date.parse(r.check_in)) / 60_000) - bm);
           worked += w;
-          const o = overtimeOf(s.id, r.date, w, r);
+          const o = overtimeOf(s.id, r.date, w, r, bm);
           if (o > 0) {
             ot += o;
             otDays++;
@@ -256,7 +256,7 @@ function createExtra({ db, ctx, now, audit, dayFor, overtimeOf = () => 0, shiftO
       let breakMin = 0;
       if (r) {
         const bl = db.prepare('SELECT * FROM breaks WHERE attendance_id = ?').all(r.id);
-        breakMin = bl.reduce((x, b) => x + Math.round(((b.end_at ? Date.parse(b.end_at) : Date.now()) - Date.parse(b.start_at)) / 60_000), 0);
+        breakMin = breakMinutesOf(r, bl);
         worked = Math.max(0, Math.round(((r.check_out ? Date.parse(r.check_out) : Date.now()) - Date.parse(r.check_in)) / 60_000) - breakMin);
       }
       days.push({
@@ -269,7 +269,7 @@ function createExtra({ db, ctx, now, audit, dayFor, overtimeOf = () => 0, shiftO
         lateMinutes: r?.late_minutes ?? 0,
         workedMinutes: worked,
         breakMinutes: breakMin,
-        overtimeMinutes: r ? overtimeOf(s.id, d, worked) : 0,
+        overtimeMinutes: r ? overtimeOf(s.id, d, worked, r, breakMin) : 0,
         autoClosed: !!r?.auto_closed,
       });
     }

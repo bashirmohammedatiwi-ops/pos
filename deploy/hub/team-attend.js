@@ -290,8 +290,11 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const sh = shiftOf(a.staff_id, a.date);
     return { ...sh, start: a.shift_start || sh.start, end: a.shift_end || sh.end, plannedBreak: a.shift_break ?? sh.breakMinutes };
   };
-  /** دقائق الأوفر تايم ليوم: العمل الفعلي ناقص الدوام الصافي (أو كل العمل في يوم العطلة) */
-  function overtimeOf(staffId, date, workedMinutes, row) {
+  /**
+   * دقائق الأوفر تايم ليوم: العمل الفعلي ناقص الدوام الصافي (أو كل العمل في يوم العطلة).
+   * الاستراحة المقررة تُعدّ مأخوذة وإن لم تُسجَّل: عدم تسجيلها لا يصير أوفر تايم.
+   */
+  function overtimeOf(staffId, date, workedMinutes, row, breakMinutes = 0) {
     const sh = row ? rowShift(row) : shiftOf(staffId, date);
     if (!sh.overtime) return 0;
     const st = settings();
@@ -302,7 +305,8 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       raw = workedMinutes;
     } else {
       const span = shiftSpan(sh);
-      raw = workedMinutes - Math.max(0, span.end - span.start - (sh.plannedBreak ?? sh.breakMinutes));
+      const planned = Math.min(sh.plannedBreak ?? sh.breakMinutes, span.end - span.start);
+      raw = workedMinutes - (span.end - span.start - planned) - Math.max(0, planned - breakMinutes);
     }
     if (raw < st.otMinMinutes || raw <= 0) return 0;
     const r = Math.max(1, st.otRoundMinutes);
@@ -706,6 +710,12 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
   const openBreak = attId => db.prepare('SELECT * FROM breaks WHERE attendance_id = ? AND end_at IS NULL').get(attId);
   const breaksOf = attId => db.prepare('SELECT * FROM breaks WHERE attendance_id = ? ORDER BY id').all(attId);
   const usedMinutes = list => list.reduce((s, b) => s + Math.round(((b.end_at ? Date.parse(b.end_at) : Date.now()) - Date.parse(b.start_at)) / 60_000), 0);
+  /** دقائق الاستراحة داخل وقت الحضور فقط: استراحة بعد وقت الانصراف المعتمد لا تُخصم من ساعات العمل */
+  const breakMinutesOf = (a, list) => {
+    const from = Date.parse(a.check_in);
+    const to = a.check_out ? Date.parse(a.check_out) : Date.now();
+    return list.reduce((s, b) => s + Math.max(0, Math.round((Math.min(to, b.end_at ? Date.parse(b.end_at) : Date.now()) - Math.max(from, Date.parse(b.start_at))) / 60_000)), 0);
+  };
   const breakView = b => ({
     id: b.id,
     startAt: b.start_at,
@@ -718,7 +728,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     if (!a) return null;
     const list = breaksOf(a.id);
     const end = a.check_out ? Date.parse(a.check_out) : Date.now();
-    const breakMin = usedMinutes(list);
+    const breakMin = breakMinutesOf(a, list);
     return {
       id: a.id,
       date: a.date,
@@ -736,7 +746,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
       edited: !!a.edited_by,
       note: a.note,
       workedMinutes: Math.max(0, Math.round((end - Date.parse(a.check_in)) / 60_000) - breakMin),
-      overtimeMinutes: overtimeOf(a.staff_id, a.date, Math.max(0, Math.round((end - Date.parse(a.check_in)) / 60_000) - breakMin), a),
+      overtimeMinutes: overtimeOf(a.staff_id, a.date, Math.max(0, Math.round((end - Date.parse(a.check_in)) / 60_000) - breakMin), a, breakMin),
       breakMinutes: breakMin,
       overMinutes: list.reduce((s, b) => s + (b.end_at ? b.over_minutes : breakView(b).overMinutes), 0),
       breaks: list.map(breakView),
@@ -1278,13 +1288,15 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     const nextOpen = atIraq(nextDate, shiftSpan(shiftOf(a.staff_id, nextDate)).start) - st.earlyMinutes * 60_000;
     const due = Math.max(end, Math.min(shift.overtime ? Infinity : end + st.autoCloseHours * 3600_000, nextOpen));
     if (Date.now() < due) return false;
-    const t = new Date(Math.max(end, Date.parse(a.check_in))).toISOString();
+    // استراحة بعد نهاية الدوام تعني أنه كان في العمل: يُعتمد آخر نشاط مسجّل لا نهاية الدوام
+    const last = Math.max(Date.parse(a.check_in), ...breaksOf(a.id).map(b => Date.parse(b.end_at || b.start_at)));
+    const t = new Date(Math.max(end, last)).toISOString();
     const ob = openBreak(a.id);
     if (ob) closeBreak(ob, new Date(Math.max(Date.parse(t), Date.parse(ob.start_at))).toISOString());
     const r = db.prepare('UPDATE attendance SET check_out = ?, auto_closed = 1 WHERE id = ? AND check_out IS NULL').run(t, a.id);
     if (!r.changes) return true;
     audit('system', 'attend.autoclose', a.id, { at: t });
-    notify('staff', [a.staff_id], { type: 'attend.auto', title: 'أُغلق حضورك تلقائياً', body: `لم تسجّل انصرافك — اعتُمد نهاية الدوام ${shift.end}. راجع مديرك إن كان خطأ.`, link: '/shift' });
+    notify('staff', [a.staff_id], { type: 'attend.auto', title: 'أُغلق حضورك تلقائياً', body: `لم تسجّل انصرافك — اعتُمد ${last > end ? 'آخر وقت مسجّل لك في العمل' : `نهاية الدوام ${shift.end}`}. راجع مديرك إن كان خطأ.`, link: '/shift' });
     emitManagers('attend', { staffId: a.staff_id });
     return true;
   }
@@ -1450,7 +1462,7 @@ function createAttend({ db, ctx, now, audit, getStaff, notify, managerIds, emit,
     return false;
   }
 
-  return { handleStaff, handleManage, handleManagerSelf, shiftOf, board, clientIp, overtimeOf, noteShopIp, shopIp };
+  return { handleStaff, handleManage, handleManagerSelf, shiftOf, board, clientIp, overtimeOf, breakMinutesOf, noteShopIp, shopIp };
 }
 
 module.exports = { createAttend, clientIp, ipMatch, normBssid };

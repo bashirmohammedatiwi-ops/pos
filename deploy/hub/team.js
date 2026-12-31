@@ -217,7 +217,7 @@ function createTeam(ctx) {
   // إصدارات التطبيق، جدول الفريق، الملخص الشهري، إشعارات Firebase
   // إشعارات الموقع (Web Push) — مع إشعارات تطبيق الهاتف في نفس المسار
   const webPush = require('./team-webpush').createWebPush({ db, dataDir: ctx.dataDir, now, subject: process.env.FOT_WEB_PUSH_SUBJECT || 'https://team.deemaalhayat.com' });
-  const extra = require('./team-extra').createExtra({ db, ctx, now, audit, dayFor: work.dayFor, overtimeOf: attend.overtimeOf, shiftOf: attend.shiftOf, webPush });
+  const extra = require('./team-extra').createExtra({ db, ctx, now, audit, dayFor: work.dayFor, overtimeOf: attend.overtimeOf, breakMinutesOf: attend.breakMinutesOf, shiftOf: attend.shiftOf, webPush });
   ctx.pushTo = (kind, ids, n) => void extra.pushTo(kind, ids, n);
   // مبيعات المحل المباشرة والأيام السابقة للمدراء
   const sales = require('./team-sales').createSales({ db, ctx, now, audit, permsOf: work.permsOf, managerIds: work.managerIds, emit: work.emit, notify: work.notify });

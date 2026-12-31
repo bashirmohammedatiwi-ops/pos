@@ -483,13 +483,14 @@ export function AttendCard({ compact }: { compact?: boolean }) {
   // في الدوام
   if (a && !a.checkOut) {
     const worked = Math.max(0, Math.round((nowMs() - Date.parse(a.checkIn)) / 60_000) - a.breakMinutes);
-    // الأوفر تايم الجاري (للمفعّل لهم): ما زاد على الدوام الصافي
+    // الأوفر تايم الجاري (للمفعّل لهم): ما زاد على الدوام، والاستراحة المقررة تُعدّ مأخوذة وإن لم تُسجَّل
     const net = (() => {
       const [sh, sm] = s.start.split(':').map(Number);
       const [eh, em] = s.end.split(':').map(Number);
       let len = eh * 60 + em - (sh * 60 + sm);
       if (len <= 0) len += 1440;
-      return Math.max(0, len - s.breakMinutes);
+      const planned = Math.min(s.plannedBreak ?? s.breakMinutes, len);
+      return len - planned + Math.max(0, planned - a.breakMinutes);
     })();
     const otNow = s.overtime ? (data.day?.off ? worked : Math.max(0, worked - net)) : 0;
     // موضع اللحظة الحالية داخل الدوام (الوردية الليلية تنتهي في اليوم التالي)
